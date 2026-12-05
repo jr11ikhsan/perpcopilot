@@ -95,8 +95,11 @@ See `src/lib/risk.ts` (header comment) and `tests/risk.test.mjs`.
 ## Proof (devnet, reproducible)
 
 `scripts/devnet-proof.mjs` runs the full loop with a throwaway keypair and prints
-every transaction signature; see [`PROOF.md`](PROOF.md) for the recorded run
-(signatures + Solscan devnet links). Re-run it yourself:
+every transaction signature; see [`PROOF.md`](PROOF.md) — status 6 Dec ~01:10 WIB:
+**pending on the devnet faucet** (the RPC `requestAirdrop` endpoint is closed,
+410 Gone; the web faucet needs a browser + captcha). No signatures yet — the
+table there is empty until the faucet step completes, and this README will not
+claim otherwise. Re-run it yourself once the throwaway wallet holds devnet SOL:
 
 ```bash
 node scripts/devnet-proof.mjs
