@@ -53,7 +53,10 @@ dashboard, risk engine + 6 unit tests (liquidation price checked against
 closed-form solutions), Drift devnet read/execute integration, demo mode, and a
 reproducible devnet proof script that opens a real SOL-PERP position with a
 throwaway keypair, deleverages 50% via the UI's exact code path, and prints the
-transaction signatures (PROOF.md).
+transaction signatures — status 6 Dec ~01:10 WIB: the script is ready but the
+run is **pending on the devnet faucet** (RPC airdrop closed, 410 Gone; web
+faucet needs a browser + captcha). PROOF.md records this honestly with an
+empty signature table until the faucet step completes.
 
 **Links.**
 - Live demo: https://jr11ikhsan.github.io/perpcopilot/
