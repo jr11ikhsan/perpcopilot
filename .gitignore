@@ -3,3 +3,7 @@ dist/
 tests/_risk.mjs
 .env
 .DS_Store
+
+# devnet proof throwaway keypairs (secret material, never commit)
+.devnet-keypair.json
+.devnet-keypair-maker.json

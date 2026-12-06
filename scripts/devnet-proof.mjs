@@ -3,27 +3,44 @@
  * PerpCopilot — devnet proof script.
  *
  * Runs the full loop with a THROWAWAY keypair (devnet only, $0):
- *   airdrop SOL -> wrap to wSOL -> open Drift user account + deposit SOL
+ *   airdrop SOL -> wrap to wSOL -> open Velocity user account + deposit SOL
  *   collateral -> open a small SOL-PERP long -> read the position back
  *   -> compute the liquidation price with the app's own model (risk.ts)
- *   and cross-check the Drift SDK's native value
+ *   and cross-check the Velocity SDK's native value
  *   -> deleverage 50% with a reduce-only market order (the UI's code path)
  *   -> close the rest with closePosition
  * Prints every transaction signature + a JSON summary.
  *
- * The keypair is saved to /tmp/perpcopilot-proof-keypair.json (NEVER committed,
- * devnet only, holds only worthless devnet SOL).
+ * The keypair is saved to .devnet-keypair.json in the repo root (gitignored,
+ * mode 600, devnet only, holds only worthless devnet SOL). It used to live in
+ * /tmp — a service restart on 6 Dec 2026 ~20:57 WIB wiped /tmp and with it
+ * the funded keypair GCT45W9a... (1.485 SOL stranded on-chain, unrecoverable:
+ * the secret never left that file). Never put a keypair in /tmp again.
+ *
+ * NOTE (6 Dec 2026): Drift Protocol was hacked in April 2026 and rebuilt as
+ * Velocity. The Drift devnet program is paused/empty; the live devnet exchange
+ * is Velocity, program vELoC1audYbSYVRXn1vPaV8Axoa9oU6BYmNGZZBDZ1P. The old
+ * @drift-labs/sdk 2.163.0-beta.13 cannot talk to it: its PerpMarket IDL is
+ * 1240 bytes while live accounts are 1560 (and `subscribe()` dies in
+ * Union.decode on the first market). This script therefore uses
+ * @velocity-exchange/sdk 0.27.0, whose velocity.json IDL matches the live
+ * program exactly (PerpMarket 1560, SpotMarket 1064, User 4496, State 1752),
+ * and whose devnet exchange_status reads 0 (active). Method names are the
+ * same as Drift's except where noted below (VelocityClient, sync PDA helper,
+ * initializeUserAccountAndDepositCollateral returns [sig, userAccount],
+ * liquidation price comes from User.liquidationPrice — the standalone
+ * calculateLiquidationPrice helper no longer exists).
  *
  * Usage: node scripts/devnet-proof.mjs [--keep-open]
  *   --keep-open: leave the position open after the 50% deleverage (skips close).
  */
 import fs from 'node:fs';
-import * as driftPkg from '@drift-labs/sdk';
+import * as veloPkg from '@velocity-exchange/sdk';
 import * as web3Pkg from '@solana/web3.js';
 import * as splPkg from '@solana/spl-token';
 
 const {
-  DriftClient,
+  VelocityClient,
   Wallet,
   OrderType,
   PositionDirection,
@@ -32,10 +49,10 @@ const {
   QUOTE_PRECISION,
   MARGIN_PRECISION,
   calculateEntryPrice,
-  calculateLiquidationPrice,
   BN,
-  getUserAccountPublicKey,
-} = driftPkg;
+  getUserAccountPublicKeySync,
+  BulkAccountLoader,
+} = veloPkg;
 const { Connection, Keypair, PublicKey, SystemProgram, Transaction } = web3Pkg;
 const {
   getAssociatedTokenAddress,
@@ -47,16 +64,34 @@ const {
 const RPC = process.env.VITE_RPC_URL || 'https://api.devnet.solana.com';
 const WSOL_MINT = new PublicKey('So11111111111111111111111111111111111111112');
 const SOL_PERP = 0;
-const KEYPAIR_PATH = '/tmp/perpcopilot-proof-keypair.json';
+const KEYPAIR_PATH = new URL('../.devnet-keypair.json', import.meta.url).pathname;
 const keepOpen = process.argv.includes('--keep-open');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function confirm(connection, sig, label) {
-  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash('confirmed');
-  const res = await connection.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, 'confirmed');
-  if (res.value.err) throw new Error(`${label} failed: ${JSON.stringify(res.value.err)} (sig ${sig})`);
-  return sig;
+  // The VM's egress makes web3.js's confirmTransaction unreliable: it gave up
+  // on a transaction that had in fact landed (finalized, slot 530120600) with
+  // TransactionExpiredBlockheightExceededError. Poll getSignatureStatuses
+  // directly instead — success is 'confirmed'/'finalized' with no error.
+  // (A dropped tx just times out here instead of a false negative.)
+  const deadline = Date.now() + 180_000;
+  for (;;) {
+    let st = null;
+    try {
+      st = (await connection.getSignatureStatuses([sig])).value[0];
+    } catch (e) {
+      // Transient RPC read failure — keep polling until the deadline.
+    }
+    if (st) {
+      if (st.err) throw new Error(`${label} failed on-chain: ${JSON.stringify(st.err)} (sig ${sig})`);
+      if (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized') return sig;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`${label} not confirmed within 180s (sig ${sig}) — check Solscan before re-running`);
+    }
+    await sleep(2000);
+  }
 }
 
 /** Same model as src/lib/risk.ts (bisection on health == 1). */
@@ -90,7 +125,12 @@ function liquidationPriceModel(collateral, positions) {
   return (a + b) / 2;
 }
 
-const out = { rpc: RPC, steps: {} };
+const out = {
+  rpc: RPC,
+  program: 'vELoC1audYbSYVRXn1vPaV8Axoa9oU6BYmNGZZBDZ1P (Velocity — Drift devnet successor)',
+  sdk: '@velocity-exchange/sdk 0.27.0',
+  steps: {},
+};
 
 async function main() {
   const connection = new Connection(RPC, 'confirmed');
@@ -108,21 +148,37 @@ async function main() {
   out.wallet = keypair.publicKey.toBase58();
   const bal = await connection.getBalance(keypair.publicKey);
   if (bal < 1.5 * 1e9) {
-    const sig = await connection.requestAirdrop(keypair.publicKey, 2 * 1e9);
-    await confirm(connection, sig, 'airdrop');
-    console.log('Airdrop 2 SOL:', sig);
-    out.steps.airdrop = sig;
+    // The devnet RPC faucet is closed (410 Gone); the web faucet needs a
+    // browser. If the airdrop fails we continue with whatever balance exists
+    // — the steps below only need fee SOL when the user account already
+    // exists (wrap/init are skipped then).
+    try {
+      const sig = await connection.requestAirdrop(keypair.publicKey, 2 * 1e9);
+      await confirm(connection, sig, 'airdrop');
+      console.log('Airdrop 2 SOL:', sig);
+      out.steps.airdrop = sig;
+    } catch (e) {
+      console.log('Airdrop failed (RPC faucet closed?) — continuing with', bal / 1e9, 'SOL:', String(e.message || e).slice(0, 120));
+    }
   } else {
     console.log('Balance already', bal / 1e9, 'SOL — skipping airdrop');
   }
 
   const wallet = new Wallet(keypair);
-  const client = new DriftClient({ connection, wallet, env: 'devnet' });
+  // Polling, not websocket: the VM's egress breaks wss (EPROTO), and the
+  // proof only needs fresh-enough reads, not a live feed.
+  const client = new VelocityClient({
+    connection,
+    wallet,
+    env: 'devnet',
+    accountSubscription: { type: 'polling', accountLoader: new BulkAccountLoader(connection, 'confirmed', 1000) },
+  });
   await client.subscribe();
-  console.log('DriftClient subscribed (devnet)');
+  console.log('VelocityClient subscribed (devnet)');
 
-  // 2. Wrap 1 SOL to wSOL and open the Drift user account with SOL collateral.
-  const [userAccount] = getUserAccountPublicKey(client.programId, keypair.publicKey);
+  // 2. Wrap 1 SOL to wSOL and open the Velocity user account with SOL collateral.
+  // (VelocityClient has no `programId` property; use client.program.programId.)
+  const userAccount = getUserAccountPublicKeySync(client.program.programId, keypair.publicKey);
   out.userAccount = userAccount.toBase58();
   const existing = await connection.getAccountInfo(userAccount);
   const ata = await getAssociatedTokenAddress(WSOL_MINT, keypair.publicKey);
@@ -142,22 +198,33 @@ async function main() {
     console.log('Wrapped 1 SOL -> wSOL:', sig);
     out.steps.wrapSol = sig;
 
-    const sig2 = await client.initializeUserAccountAndDepositCollateral(
+    // Velocity's initializeUserAccountAndDepositCollateral returns
+    // [signature, userAccount] (Drift's returned just the signature).
+    const [sig2] = await client.initializeUserAccountAndDepositCollateral(
       new BN(1 * 1e9), // 1 SOL, token precision = lamports
       ata,
       1, // SOL spot market
     );
     await confirm(connection, sig2, 'init user + deposit');
-    console.log('Init Drift user + deposit 1 SOL collateral:', sig2);
+    console.log('Init Velocity user + deposit 1 SOL collateral:', sig2);
     out.steps.initAndDeposit = sig2;
   } else {
-    console.log('Drift user account already exists — skipping init/deposit');
+    console.log('Velocity user account already exists — skipping init/deposit');
   }
   await sleep(3000);
 
   // 3. Open a small SOL-PERP long (0.1 SOL).
-  let account = client.getUserAccount();
+  // On mainnet a keeper fills a market order against the AMM within seconds.
+  // On devnet there is no keeper, so this script fills its own order
+  // (fillPerpOrder, AMM only — the same public instruction keepers call).
+  // If the devnet oracle is stale the program refuses every fill
+  // ("AMM cannot fill order: oracle not valid for low risk fills" /
+  // "no fulfillment methods found") and the order expires unfilled — see the
+  // BLOCKED exit below. That is an environment failure, not a code failure:
+  // the order, the auction and the fill attempts are all real on-chain txs.
+  let account = client.getUserAccountOrThrow();
   let pos = account.perpPositions.find((p) => p.marketIndex === SOL_PERP && !p.baseAssetAmount.isZero());
+  out.steps.fillAttempts = [];
   if (!pos) {
     const sig = await client.placePerpOrder({
       orderType: OrderType.MARKET,
@@ -166,17 +233,53 @@ async function main() {
       baseAssetAmount: new BN(0.1 * BASE_PRECISION),
     });
     await confirm(connection, sig, 'open long');
-    console.log('Opened SOL-PERP long 0.1:', sig);
+    console.log('Placed SOL-PERP market long 0.1 (order, not yet filled):', sig);
     out.steps.openLong = sig;
-    await sleep(5000);
-    account = client.getUserAccount();
-    pos = account.perpPositions.find((p) => p.marketIndex === SOL_PERP && !p.baseAssetAmount.isZero());
+    // Keeper loop: poll for the position; try to fill the open order every 5s.
+    // A market-order auction lasts 180 slots (~72s); poll a little past it.
+    for (let i = 0; i < 18; i++) {
+      await sleep(5000);
+      account = client.getUserAccountOrThrow();
+      pos = account.perpPositions.find((p) => p.marketIndex === SOL_PERP && !p.baseAssetAmount.isZero());
+      if (pos) break;
+      const openOrder = account.orders.find((o) => o.marketIndex === SOL_PERP && JSON.stringify(o.status).includes('open'));
+      if (!openOrder) break; // order expired/cancelled unfilled
+      try {
+        const fillSig = await client.fillPerpOrder(userAccount, account, { marketIndex: SOL_PERP, orderId: openOrder.orderId });
+        console.log(`Keeper fill attempt ${i + 1} (order ${openOrder.orderId}):`, fillSig);
+        out.steps.fillAttempts.push(fillSig);
+      } catch (e) {
+        console.log(`Keeper fill attempt ${i + 1} failed to send:`, String(e.message || e).slice(0, 160));
+      }
+    }
   }
-  if (!pos) throw new Error('No SOL-PERP position after open attempt');
+  if (!pos) {
+    // BLOCKED: the trade cannot fill on this devnet right now. Record the
+    // evidence (oracle slot vs chain slot) and exit nonzero WITHOUT claiming
+    // a proof. Re-run the script when the devnet oracle feed resumes; the
+    // same script will then fill the order and print the full PROOF SUMMARY.
+    const oracle = client.getOracleDataForPerpMarket(SOL_PERP);
+    const slot = await connection.getSlot('confirmed');
+    out.blocked = {
+      reason: 'SOL-PERP market order placed but never filled: the devnet Pyth Lazer oracle is stale, so the program refuses every fill (AMM and order book).',
+      evidence: [
+        'Program log on fill attempts: "AMM cannot fill order: oracle not valid for low risk fills" / "no fulfillment methods found" / "Perp market = 0 oracle deemed invalid".',
+        'Pyth Lazer is a token-gated stream (docs.pyth.network/pro): refreshing it needs a Pyth Pro API key, which this task does not have.',
+      ],
+      oraclePrice: Number(oracle.price.toString()) / PRICE_PRECISION,
+      oracleSlot: Number(oracle.slot?.toString() || 0),
+      chainSlot: slot,
+      oracleDelaySlots: slot - Number(oracle.slot?.toString() || 0),
+    };
+    console.log('\n=== PROOF BLOCKED ===');
+    console.log(JSON.stringify(out, null, 2));
+    await client.unsubscribe();
+    process.exit(2);
+  }
   console.log('Position base:', pos.baseAssetAmount.toString(), 'quoteEntry:', pos.quoteAssetAmount.toString());
 
   // 4. Read back + compute liquidation price (app model vs SDK native).
-  const market = client.getPerpMarketAccount(SOL_PERP);
+  const market = client.getPerpMarketAccountOrThrow(SOL_PERP);
   const oracle = client.getOracleDataForPerpMarket(SOL_PERP);
   const markPrice = Number(oracle.price.toString()) / PRICE_PRECISION;
   const entryPrice = Number(calculateEntryPrice(pos).toString()) / PRICE_PRECISION;
@@ -184,10 +287,12 @@ async function main() {
   const mmr = market.marginRatioMaintenance / MARGIN_PRECISION;
   const user = client.getUser();
   const totalCollateral = Number(user.getTotalCollateral().toString()) / QUOTE_PRECISION;
-  const freeCollateral = user.getFreeCollateral('Maintenance');
   const positions = [{ marketIndex: SOL_PERP, baseAssetAmount: baseAmount, entryPrice, currentPrice: markPrice, marginRatioMaintenance: mmr }];
   const modelLiq = liquidationPriceModel(totalCollateral, positions);
-  const sdkLiqBn = calculateLiquidationPrice(freeCollateral, pos.baseAssetAmount.abs().muln(market.marginRatioMaintenance), oracle.price);
+  // Velocity removed Drift's standalone calculateLiquidationPrice helper; the
+  // SDK-native value is User.liquidationPrice (linear extrapolation from free
+  // collateral; BN(-1) sentinel when a price move alone cannot liquidate).
+  const sdkLiqBn = user.liquidationPrice(SOL_PERP);
   const sdkLiq = sdkLiqBn.isNeg() ? null : Number(sdkLiqBn.toString()) / PRICE_PRECISION;
   console.log(JSON.stringify({
     markPrice, entryPrice, baseAmount, mmr, totalCollateralUsd: totalCollateral,
@@ -208,7 +313,7 @@ async function main() {
   console.log('Deleveraged 50% (reduce-only SHORT 0.05 SOL):', sigReduce);
   out.steps.deleverage50 = sigReduce;
   await sleep(5000);
-  account = client.getUserAccount();
+  account = client.getUserAccountOrThrow();
   pos = account.perpPositions.find((p) => p.marketIndex === SOL_PERP && !p.baseAssetAmount.isZero());
   console.log('Position after deleverage:', pos ? `${Number(pos.baseAssetAmount.toString()) / BASE_PRECISION} SOL` : 'CLOSED');
   out.positionAfterDeleverage = pos ? Number(pos.baseAssetAmount.toString()) / BASE_PRECISION : 0;
